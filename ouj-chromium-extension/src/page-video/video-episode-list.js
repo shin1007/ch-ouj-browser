@@ -153,7 +153,8 @@ async function insertEpisodeListMenu(titleElement) {
 
   // 視聴状況を非同期で取得してマークに反映する（同時実行数を制限）。
   // 多くはキャッシュ(40分)から返るため、実際のリクエスト数は限定的
-  const gate = window.createConcurrencyGate(3);
+  // 別の回へ移ったら、まだ始まっていない取得は捨てる(abortOnNavigate。理由はutils/net.js)
+  const gate = window.createConcurrencyGate(3, { abortOnNavigate: true });
   listContainer.querySelectorAll('.episode-watched-toggle').forEach((toggle) => {
     const contentId = toggle.dataset.contentId;
     const applyState = (isFinished) => {

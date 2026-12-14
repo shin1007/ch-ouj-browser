@@ -1,6 +1,6 @@
 /**
  * ネットワーク／キャッシュ関連のユーティリティ。
- * fetchWithCache / fetchFromNetwork / createConcurrencyGate。
+ * fetchWithCache / fetchFromNetwork / createConcurrencyGate / isOujNavigationAbortError。
  */
 
 // サイトAPIのエラーコード: CODE_401_NOT_FOUND_SESSION。
@@ -65,6 +65,24 @@ const fetchWithCache = async (url, cacheKey, minute=720, isValid) => {
     // console.warn(`fetchWithCache: ${cacheKey} のキャッシュされたデータも見つかりませんでした。`);
     return null;
 };
+// SPA内のページ遷移の回数。content.jsがURL変化のたびに発行する ouj:locationchange で数える。
+// createConcurrencyGateの abortOnNavigate で「作った時点のページから離れたか」を判定するのに使う。
+let oujPageGeneration = 0;
+window.addEventListener('ouj:locationchange', () => { oujPageGeneration++; });
+
+/**
+ * ページ遷移で打ち切られた、まだ始まっていない待ち行列の仕事を表すエラー。
+ * 呼び出し元は isOujNavigationAbortError() で見分け、「失敗」ではなく「やらなかった」と扱う
+ * (例: 一覧の項目に「分類できなかった」印を付けず、戻ってきたときに分類し直せるようにする)。
+ */
+const OUJ_NAVIGATION_ABORT_ERROR_NAME = 'OujNavigationAbortError';
+const createNavigationAbortError = () => {
+    const error = new Error('ページ遷移により取得を取りやめました');
+    error.name = OUJ_NAVIGATION_ABORT_ERROR_NAME;
+    return error;
+};
+const isOujNavigationAbortError = (error) => !!error && error.name === OUJ_NAVIGATION_ABORT_ERROR_NAME;
+
 /**
  * ページ全体で共有する同時実行数ゲートを作る。
  * runWithConcurrencyLimitは1回の呼び出し内でしか同時実行数を制限できないため、
@@ -73,23 +91,46 @@ const fetchWithCache = async (url, cacheKey, minute=720, isValid) => {
  * リクエストを投げ始める）では、呼び出し元ごとの制限を足し合わせた分だけ
  * 実際の同時リクエスト数が増えてしまう。createConcurrencyGateは呼び出し元を
  * またいで1つの上限を共有するためのユーティリティ。
+ *
+ * abortOnNavigate を指定すると、ゲートを作ったページから別のページへ移った時点で、
+ * まだ始まっていない待ち行列の仕事を捨てる(Promiseは OujNavigationAbortError で reject)。
+ * 一覧ページは画面内の項目ごとに数十〜数百件のAPI取得を待ち行列に積むため、これが無いと
+ * ページを離れた後も前のページの取得が延々と続き、遷移を重ねるほど「前のページたちの取得」が
+ * 同時に流れ続けてサイト自身の通信(画面のデータやサムネイル画像)を押しのけ、
+ * サイト側がエラーで読み込めなくなっていた。既に始まっている取得はそのまま完了させる。
  * @param {number} limit - ページ全体での同時実行数の上限
+ * @param {{ abortOnNavigate?: boolean }} [options]
  * @returns {{ run: (fn: () => Promise<any>) => Promise<any> }}
  */
-const createConcurrencyGate = (limit) => {
+const createConcurrencyGate = (limit, options = {}) => {
+    const abortOnNavigate = !!options.abortOnNavigate;
+    const createdGeneration = oujPageGeneration;
     let active = 0;
     const queue = [];
+    const isStale = () => abortOnNavigate && oujPageGeneration !== createdGeneration;
     const runNext = () => {
+        if (isStale()) {
+            // 前のページの残りはまとめて捨てる
+            while (queue.length > 0) queue.shift().reject(createNavigationAbortError());
+            return;
+        }
         if (active >= limit || queue.length === 0) return;
         active++;
         const { fn, resolve, reject } = queue.shift();
-        fn().then(
+        let promise;
+        try {
+            promise = Promise.resolve(fn());
+        } catch (error) {
+            promise = Promise.reject(error);
+        }
+        promise.then(
             (value) => { active--; resolve(value); runNext(); },
             (error) => { active--; reject(error); runNext(); }
         );
     };
     return {
         run(fn) {
+            if (isStale()) return Promise.reject(createNavigationAbortError());
             return new Promise((resolve, reject) => {
                 queue.push({ fn, resolve, reject });
                 runNext();
@@ -98,28 +139,41 @@ const createConcurrencyGate = (limit) => {
     };
 };
 const fetchFromNetwork = async (url) => {
+    let response;
     try {
-        const response = await fetch(url);
-        const data = await response.json();
-        if (data && data.error && data.error.code === OUJ_SESSION_NOT_FOUND_ERROR_CODE) {
-            // サイト側のセッション確立待ちの一時的な競合とみなし、少し待って1回だけ再試行する。
-            await new Promise(resolve => setTimeout(resolve, 300));
-            const retryResponse = await fetch(url);
-            return retryResponse.json();
-        }
-        return data;
+        response = await fetch(url);
     } catch (error) {
-        // 50ms待ってからリトライ
-        await new Promise(resolve => setTimeout(resolve, 50));
+        // fetch自体の失敗(通信の瞬断など)だけ、少し待って1回だけ再試行する
+        await new Promise(resolve => setTimeout(resolve, 300));
         try {
-            const response = await fetch(url);
-            return response.json();
-        } catch (error) {
-            console.warn(`fetchFromNetwork: ${url} のネットワークからのデータ取得に失敗しました。エラー: ${error.message}`);
+            response = await fetch(url);
+        } catch (retryError) {
+            console.warn(`fetchFromNetwork: ${url} のネットワークからのデータ取得に失敗しました。エラー: ${retryError.message}`);
             return null;
         }
     }
+    let data;
+    try {
+        data = await response.json();
+    } catch (error) {
+        // 混雑時の 429/503 などはJSONでない応答が返る。以前はここでも50ms後に即再試行しており、
+        // サーバーが混んでいるときほど拡張のリクエストが倍に増えて悪化させていたため、再試行しない
+        console.warn(`fetchFromNetwork: ${url} の応答を読めませんでした(HTTP ${response.status})`);
+        return null;
+    }
+    if (data && data.error && data.error.code === OUJ_SESSION_NOT_FOUND_ERROR_CODE) {
+        // サイト側のセッション確立待ちの一時的な競合とみなし、少し待って1回だけ再試行する。
+        await new Promise(resolve => setTimeout(resolve, 300));
+        try {
+            const retryResponse = await fetch(url);
+            return await retryResponse.json();
+        } catch (error) {
+            return null;
+        }
+    }
+    return data;
 };
 // グローバル関数として公開
 window.fetchWithCache = fetchWithCache;
 window.createConcurrencyGate = createConcurrencyGate;
+window.isOujNavigationAbortError = isOujNavigationAbortError;

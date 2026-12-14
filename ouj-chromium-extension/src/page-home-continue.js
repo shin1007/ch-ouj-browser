@@ -10,7 +10,8 @@ const HOME_CONTINUE_SCAN_LIMIT = 6; // 履歴の先頭から何件までを調�
 async function collectContinueWatchingItems() {
   const history = window.getSetting('history', []);
   if (!Array.isArray(history) || history.length === 0) return [];
-  const gate = window.createConcurrencyGate(3);
+  // ホームを離れたら、まだ始まっていない取得は捨てる(abortOnNavigate。理由はutils/net.js)
+  const gate = window.createConcurrencyGate(3, { abortOnNavigate: true });
   const targets = history.slice(0, HOME_CONTINUE_SCAN_LIMIT);
   const results = await Promise.all(targets.map(async (entry) => {
     try {

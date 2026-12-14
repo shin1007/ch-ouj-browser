@@ -126,8 +126,10 @@ function startCourseProgressObserver() {
   // ページ内の全科目で共有する同時実行数ゲート。IntersectionObserverは初回表示時に
   // 画面内の科目フォルダをまとめて検知するため、科目ごとに個別の並列数を持たせると
   // 合計の同時リクエスト数が際限なく増えてしまう。1つのゲートを全科目で共有することで、
-  // ページ全体での同時リクエスト数を確実に抑える
-  const gate = window.createConcurrencyGate(4);
+  // ページ全体での同時リクエスト数を確実に抑える。
+  // 別ページへ移ったら、まだ始まっていない取得は捨てる(abortOnNavigate)。科目ごとに最大31件の
+  // 取得を積むため、捨てないと遷移を重ねるほど前のページの取得が裏で流れ続けてしまう
+  const gate = window.createConcurrencyGate(4, { abortOnNavigate: true });
   const observer = new IntersectionObserver(
     (entries) => {
       entries.forEach((entry) => {

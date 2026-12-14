@@ -257,6 +257,13 @@ async function classifySearchResultItem(item, gate, context = 'search') {
     }
     item.dataset.oujClassified = 'done';
   } catch (error) {
+    if (window.isOujNavigationAbortError && window.isOujNavigationAbortError(error)) {
+      // ページを離れたので取得を取りやめただけ。「分類できなかった」とはせず未分類に戻し、
+      // 同じ一覧へ戻ってきたとき(DOMが使い回される場合)に分類し直せるようにする
+      delete item.dataset.oujClassified;
+      item.__oujClassifyPromise = null;
+      return;
+    }
     item.dataset.oujClassified = 'unavailable';
   }
   applyFiltersToItem(item);
@@ -416,8 +423,9 @@ function startSearchFilterObserver(context = 'search') {
   }
   // ページ内の全検索結果項目で共有する同時実行数ゲート。IntersectionObserverは
   // 初回表示時に画面内の項目をまとめて検知するため、項目ごとに個別の並列数を
-  // 持たせると合計の同時リクエスト数が際限なく増えてしまう
-  const gate = window.createConcurrencyGate(4);
+  // 持たせると合計の同時リクエスト数が際限なく増えてしまう。
+  // 別ページへ移ったら、まだ始まっていない取得は捨てる(abortOnNavigate。理由はutils/net.js)
+  const gate = window.createConcurrencyGate(4, { abortOnNavigate: true });
   const observer = new IntersectionObserver(
     (entries) => {
       entries.forEach((entry) => {
