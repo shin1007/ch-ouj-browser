@@ -73,36 +73,93 @@ function extractContentIdFromThumbnail(thumbnailElement) {
   return null;
 }
 
-/**
- * サムネイルに進捗バーを表示するメイン関数
- */
-async function showThumbnailProgress() {
-  // サムネイル要素を取得
-  const thumbnails = document.querySelectorAll('.thumb-main');
+// サムネイルごとの処理状態(dataset.oujThumbProgress)。
+//   'observing' … 画面内に入るのを待っている / 'pending' … 取得中 / 'done' … 描画済み(または進捗0)
+// 以前はサムネイルが追加されるたびに「ページ上の全サムネイル」を先頭から順に取得し直しており、
+// しかも画面に見えていない(Ionicが裏に残している前のページの)サムネイルまで対象にしていた。
+// 遷移を重ねるほど1回の走査が長くなり、走査同士も重なって、拡張の通信がサイト自身の通信
+// (画面のデータやサムネイル画像)を押しのけ、サイトがエラーで読み込めなくなる原因になっていた。
+// そこで、1枚につき1回だけ、画面内(付近)に入ったものだけを、同時実行数を絞って取得する。
+const OUJ_THUMB_PROGRESS_CONCURRENCY = 4;
+let oujThumbProgressObserver = null;
+let oujThumbProgressGate = null;
+let oujThumbProgressGateGeneration = -1;
+let oujThumbPageGeneration = 0;
+let oujThumbScanScheduled = false;
+window.addEventListener('ouj:locationchange', () => { oujThumbPageGeneration++; });
 
-  for (const thumbnail of thumbnails) {
-    try {
-      // 拡張機能自身のネイティブ風パネル内のサムネイルは進捗描画済みのため対象外
-      if (thumbnail.closest(OUJ_NATIVE_OVERLAY_SELECTOR)) {
-        continue;
-      }
-      // コンテンツIDを抽出
-      const contentId = extractContentIdFromThumbnail(thumbnail);
-      if (!contentId) {
-        continue;
-      }
-      
-      // 再生進捗を取得
-      const progress = await window.getVideoProgress(contentId);
-      
-      // 進捗が0より大きい場合のみ進捗バーを表示
-      if (progress > 0) {
-        addProgressBarToThumbnail(thumbnail, progress);
-      }
-    } catch (error) {
-      console.error('showThumbnailProgress: エラーが発生しました:', error);
-    }
+// ページごとのゲート。別ページへ移ったら前のページの待ち行列は捨てる(utils/net.jsのabortOnNavigate)
+function getThumbnailProgressGate() {
+  if (!oujThumbProgressGate || oujThumbProgressGateGeneration !== oujThumbPageGeneration) {
+    oujThumbProgressGate = window.createConcurrencyGate(OUJ_THUMB_PROGRESS_CONCURRENCY, { abortOnNavigate: true });
+    oujThumbProgressGateGeneration = oujThumbPageGeneration;
   }
+  return oujThumbProgressGate;
+}
+
+function getThumbnailProgressObserver() {
+  if (oujThumbProgressObserver) return oujThumbProgressObserver;
+  oujThumbProgressObserver = new IntersectionObserver((entries) => {
+    entries.forEach((entry) => {
+      if (!entry.isIntersecting) return;
+      const thumbnail = entry.target;
+      oujThumbProgressObserver.unobserve(thumbnail);
+      loadThumbnailProgress(thumbnail);
+    });
+  }, { root: null, rootMargin: '200px 0px', threshold: 0 });
+  return oujThumbProgressObserver;
+}
+
+async function loadThumbnailProgress(thumbnail) {
+  const contentId = extractContentIdFromThumbnail(thumbnail);
+  if (!contentId) {
+    // 画像のsrcがまだ入っていない等。次にサムネイルが追加されたときの走査で拾い直す
+    delete thumbnail.dataset.oujThumbProgress;
+    return;
+  }
+  thumbnail.dataset.oujThumbProgress = 'pending';
+  try {
+    // 待っている間に一覧から外れたものは取りに行かない
+    const progress = await getThumbnailProgressGate().run(
+      () => (thumbnail.isConnected ? window.getVideoProgress(contentId) : Promise.resolve(0))
+    );
+    thumbnail.dataset.oujThumbProgress = 'done';
+    // 進捗が0より大きい場合のみ進捗バーを表示
+    if (progress > 0) addProgressBarToThumbnail(thumbnail, progress);
+  } catch (error) {
+    if (window.isOujNavigationAbortError && window.isOujNavigationAbortError(error)) {
+      // ページを離れたので取りやめただけ。同じDOMへ戻ってきたら改めて取得できるよう監視に戻す
+      thumbnail.dataset.oujThumbProgress = 'observing';
+      if (thumbnail.isConnected) getThumbnailProgressObserver().observe(thumbnail);
+      return;
+    }
+    thumbnail.dataset.oujThumbProgress = 'done';
+    console.error('showThumbnailProgress: エラーが発生しました:', error);
+  }
+}
+
+/**
+ * まだ扱っていないサムネイルを、画面内に入ったら進捗を取得するよう登録する
+ */
+function showThumbnailProgress() {
+  const observer = getThumbnailProgressObserver();
+  document.querySelectorAll('.thumb-main').forEach((thumbnail) => {
+    if (thumbnail.dataset.oujThumbProgress) return;
+    // 拡張機能自身のネイティブ風パネル内のサムネイルは進捗描画済みのため対象外
+    if (thumbnail.closest(OUJ_NATIVE_OVERLAY_SELECTOR)) return;
+    thumbnail.dataset.oujThumbProgress = 'observing';
+    observer.observe(thumbnail);
+  });
+}
+
+// DOM変化のたびに走査が重ならないよう、まとめて1回にする
+function scheduleThumbnailProgressScan() {
+  if (oujThumbScanScheduled) return;
+  oujThumbScanScheduled = true;
+  setTimeout(() => {
+    oujThumbScanScheduled = false;
+    showThumbnailProgress();
+  }, 100); // 少し遅延させてDOMの構築を待つ
 }
 
 /**
@@ -156,7 +213,7 @@ function initializeThumbnailProgress() {
     });
     
     if (shouldUpdate) {
-      setTimeout(showThumbnailProgress, 100); // 少し遅延させてDOMの構築を待つ
+      scheduleThumbnailProgressScan();
     }
   });
   
