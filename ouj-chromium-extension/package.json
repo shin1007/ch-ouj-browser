@@ -1,6 +1,9 @@
 {
   "name": "ouj-chromium-extension",
   "private": true,
+  "engines": {
+    "node": "26.x"
+  },
   "version": "1.0.0",
   "description": "放送大学授業ブラウザ拡張機能の表示テスト（Playwright視覚回帰テスト）",
   "scripts": {
